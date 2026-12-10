@@ -7,6 +7,9 @@ DOWNLOAD_DIR="."
 GAME_SERVER=$1
 APK_URL=$2
 BUILD_TYPE="APK" # 默认构建类型
+# 渠道名匹配忽略大小写：huawei / HuAWei 都能认，产物名仍按原始填法
+SERVER_UC=$(printf '%s' "${GAME_SERVER}" | tr 'a-z' 'A-Z')
+DOWNLOAD_MODE="url" # 默认按直链下载，可选 xapk / huawei / meizu
 
 # 检查参数
 CHECK_PARAM() {
@@ -23,12 +26,26 @@ CHECK_PARAM() {
     # 检测是否需要使用XAPK构建模式
     # 对于国际服务器（EN、JP、KR）和TW服务器，使用XAPK模式
     # 这些服务器通常通过apkeep直接下载，不需要APK_URL参数
-    case "${GAME_SERVER}" in
+    case "${SERVER_UC}" in
         "TW" | "EN" | "JP" | "KR")
             BUILD_TYPE="XAPK"
+            DOWNLOAD_MODE="xapk"
             echo "检测到需要使用XAPK构建模式: ${GAME_SERVER}"
             ;;
+        "HUAWEI")
+            # 华为渠道：走 apkeep 的 AppGallery 源直接取包，不需要 APK_URL
+            BUILD_TYPE="APK"
+            DOWNLOAD_MODE="huawei"
+            echo "使用华为应用市场直取模式: ${GAME_SERVER}（无需填写下载链接）"
+            ;;
+        "MEIZU")
+            # 魅族渠道：走应用商店上架接口拿直链，不需要 APK_URL
+            BUILD_TYPE="APK"
+            DOWNLOAD_MODE="meizu"
+            echo "使用魅族应用商店直取模式: ${GAME_SERVER}（无需填写下载链接）"
+            ;;
         *)
+            DOWNLOAD_MODE="url"
             # 其他服务器需要提供APK下载链接
             if [ -z "${APK_URL}" ]; then
                 echo "APK下载链接不能为空"
@@ -42,7 +59,7 @@ CHECK_PARAM() {
 
 # 设置包名和文件名（XAPK模式使用）
 SET_BUNDLE_ID() {
-    case "$GAME_SERVER" in
+    case "${SERVER_UC}" in
         "TW")
             GAME_BUNDLE_ID="com.hkmanjuu.azurlane.gp"
             ;;
@@ -90,24 +107,43 @@ DOWNLOAD_APKTOOL() {
     local OWNER="iBotPeaches"
     local REPO="Apktool"
     local FILENAME="apktool.jar"
+    local DOWNLOAD_LINK=""
+    local FIXED_TAG=""
 
     echo "正在下载Apktool..."
-    # 新增判断：修复TW在新版Apktool反编译 Androidmanifest.xml 时报错
-    if [ "${GAME_SERVER}" == "TW" ]; then
-    API_URL="https://api.github.com/repos/${OWNER}/${REPO}/releases/tags/v2.12.1"
-    else
-    API_URL="https://api.github.com/repos/${OWNER}/${REPO}/releases/latest"
+    # 修复TW在新版Apktool反编译 Androidmanifest.xml 时报错：固定版本
+    if [ "${SERVER_UC}" == "TW" ]; then
+        FIXED_TAG="v2.12.1"
     fi
-    
-    local API_RESPONSE=$(curl -s "${API_URL}")
-    local DOWNLOAD_LINK=$(echo "${API_RESPONSE}" | jq -r '.assets[] | select(.name | endswith(".jar")) | .browser_download_url' | head -n 1)
-    if [ -z "${DOWNLOAD_LINK}" ] || [ "${DOWNLOAD_LINK}" == "null" ]; then
+
+    if [ -n "${FIXED_TAG}" ]; then
+        DOWNLOAD_LINK="https://github.com/${OWNER}/${REPO}/releases/download/${FIXED_TAG}/apktool_${FIXED_TAG#v}.jar"
+    else
+        local API_RESPONSE=""
+        # 先走 API；带上 token 可以避开匿名 60 次/小时的限流
+        if [ -n "${GITHUB_TOKEN}" ]; then
+            API_RESPONSE=$(curl -s -H "Authorization: Bearer ${GITHUB_TOKEN}" "https://api.github.com/repos/${OWNER}/${REPO}/releases/latest")
+        else
+            API_RESPONSE=$(curl -s "https://api.github.com/repos/${OWNER}/${REPO}/releases/latest")
+        fi
+        DOWNLOAD_LINK=$(printf '%s' "${API_RESPONSE}" | jq -r '[.assets[]? | select(.name | endswith(".jar")) | .browser_download_url] | first // empty' 2>/dev/null)
+        # API 被限流或结构变了（assets 为 null）时，改用 releases/latest 的重定向自己拼地址
+        if [ -z "${DOWNLOAD_LINK}" ] || [ "${DOWNLOAD_LINK}" = "null" ]; then
+            local LATEST_TAG
+            LATEST_TAG=$(curl -sI "https://github.com/${OWNER}/${REPO}/releases/latest" | tr -d '\r' | awk -F'/tag/' 'tolower($1) ~ /^location:/ {print $2; exit}')
+            if [ -n "${LATEST_TAG}" ]; then
+                DOWNLOAD_LINK="https://github.com/${OWNER}/${REPO}/releases/download/${LATEST_TAG}/apktool_${LATEST_TAG#v}.jar"
+            fi
+        fi
+    fi
+
+    if [ -z "${DOWNLOAD_LINK}" ] || [ "${DOWNLOAD_LINK}" = "null" ]; then
         echo "无法找到Apktool下载链接"
         exit 1
     fi
+    echo "Apktool下载地址：${DOWNLOAD_LINK}"
 
-    curl -L -o "${DOWNLOAD_DIR}/${FILENAME}" "${DOWNLOAD_LINK}"
-    if [ $? -eq 0 ]; then
+    if curl -fsSL -o "${DOWNLOAD_DIR}/${FILENAME}" "${DOWNLOAD_LINK}"; then
         echo "Apktool下载成功！文件保存至：${DOWNLOAD_DIR}/${FILENAME}"
     else
         echo "Apktool下载失败，请重试"
@@ -117,7 +153,67 @@ DOWNLOAD_APKTOOL() {
 
 # 下载APK（通用函数，根据构建类型执行不同的下载逻辑）
 DOWNLOAD_APK() {
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
+    if [ "${DOWNLOAD_MODE}" = "huawei" ]; then
+        # 华为渠道：apkeep 本身就支持 AppGallery，不用自己维护接口
+        local HUAWEI_ID="com.bilibili.blhx.huawei"
+        echo "正在通过 apkeep 从华为应用市场下载 ${HUAWEI_ID}..."
+        "${DOWNLOAD_DIR}/apkeep" -a "${HUAWEI_ID}" -d huawei-app-gallery "${DOWNLOAD_DIR}/"
+        if [ $? -ne 0 ]; then
+            echo "华为渠道包下载失败！"
+            exit 1
+        fi
+
+        local SRC_APK=$(find "${DOWNLOAD_DIR}" -maxdepth 1 -name "${HUAWEI_ID}*.apk" | head -n 1)
+        if [ -z "${SRC_APK}" ]; then
+            # 万一下成分包格式，就从里面挑最大的那个 apk
+            local SRC_XAPK=$(find "${DOWNLOAD_DIR}" -maxdepth 1 -name "${HUAWEI_ID}*.xapk" | head -n 1)
+            if [ -n "${SRC_XAPK}" ]; then
+                echo "下载到的是 XAPK，试着提取其中的 APK..."
+                mkdir -p "${DOWNLOAD_DIR}/${HUAWEI_ID}_unzip"
+                unzip -o "${SRC_XAPK}" -d "${DOWNLOAD_DIR}/${HUAWEI_ID}_unzip" > /dev/null
+                local BEST="" BEST_SIZE=0 SZ=0
+                for f in "${DOWNLOAD_DIR}/${HUAWEI_ID}_unzip"/*.apk; do
+                    [ -f "$f" ] || continue
+                    SZ=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f")
+                    if [ "$SZ" -gt "$BEST_SIZE" ]; then BEST="$f"; BEST_SIZE=$SZ; fi
+                done
+                SRC_APK="$BEST"
+            fi
+        fi
+
+        if [ -z "${SRC_APK}" ] || [ ! -f "${SRC_APK}" ]; then
+            echo "未找到华为渠道包，当前目录内容："
+            ls -la "${DOWNLOAD_DIR}"
+            exit 1
+        fi
+        mv -f "${SRC_APK}" "${DOWNLOAD_DIR}/${GAME_SERVER}.apk"
+        echo "华为渠道包 [${GAME_SERVER}.apk] 下载完成"
+    elif [ "${DOWNLOAD_MODE}" = "meizu" ]; then
+        # 魅族渠道：download/url 这个接口不用签名，直接返回带时效签名的直链
+        local MEIZU_ID="com.bilibili.blhx.mz"
+        local MEIZU_JSON="${DOWNLOAD_DIR}/meizu_resp.json"
+        echo "正在请求魅族应用商店直链 ${MEIZU_ID}..."
+        curl -fsSL -o "${MEIZU_JSON}" "https://api-store.mlinkapp.com/games/public/download/url?package_name=${MEIZU_ID}"
+        if [ $? -ne 0 ]; then
+            echo "魅族直链接口请求失败"
+            exit 1
+        fi
+
+        local MEIZU_URL=$(jq -r '[.. | objects | .download_url? // empty] | first // empty' "${MEIZU_JSON}")
+        if [ -z "${MEIZU_URL}" ] || [ "${MEIZU_URL}" = "null" ]; then
+            echo "魅族接口没有返回下载直链，返回内容："
+            cat "${MEIZU_JSON}"
+            exit 1
+        fi
+        echo "已拿到直链，开始下载..."
+        curl -fL -o "${DOWNLOAD_DIR}/${GAME_SERVER}.apk" "${MEIZU_URL}"
+        if [ $? -ne 0 ]; then
+            echo "魅族渠道包下载失败"
+            exit 1
+        fi
+        rm -f "${MEIZU_JSON}"
+        echo "魅族渠道包 [${GAME_SERVER}.apk] 下载完成"
+    elif [ "${BUILD_TYPE}" = "XAPK" ]; then
         # XAPK模式下载逻辑
         echo "正在使用apkeep下载XAPK..."
         "${DOWNLOAD_DIR}/apkeep" -a "${GAME_BUNDLE_ID}" "${DOWNLOAD_DIR}/"
@@ -141,12 +237,23 @@ DOWNLOAD_APK() {
         # 普通APK模式下载逻辑
         APK_FILENAME="${GAME_SERVER}.apk"
         echo "正在下载APK..."
-        curl -L -o "${DOWNLOAD_DIR}/${APK_FILENAME}" "${APK_URL}"
-        if [ $? -ne 0 ]; then
+        # 官方 CDN 不带 Referer 会直接回 403（body 只有 146 字节），必须带上 UA 和 Referer
+        if ! curl -fL --retry 3 --retry-delay 3 \
+            -A "Mozilla/5.0 (Linux; Android 12; Mobile)" \
+            -e "https://www.biligame.com/" \
+            -o "${DOWNLOAD_DIR}/${APK_FILENAME}" "${APK_URL}"; then
             echo "APK下载失败"
             exit 1
         fi
-        echo "APK [${APK_FILENAME}] 下载完成"
+        # 防止把 403 错误页当成安装包存下来
+        local APK_SIZE
+        APK_SIZE=$(stat -c %s "${DOWNLOAD_DIR}/${APK_FILENAME}" 2>/dev/null || echo 0)
+        if [ "${APK_SIZE}" -lt 52428800 ]; then
+            echo "下载到的文件只有 ${APK_SIZE} 字节，不是正常的安装包。返回内容前 200 字节："
+            head -c 200 "${DOWNLOAD_DIR}/${APK_FILENAME}"; echo
+            exit 1
+        fi
+        echo "APK [${APK_FILENAME}] 下载完成，大小 $((${APK_SIZE} / 1024 / 1024)) MB"
     fi
 }
 
