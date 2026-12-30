@@ -165,7 +165,7 @@ INJECT_MT_PROVIDER() {
     mkdir -p "${TARGET_DIR}/smali"
     if [ ! -d "MTDataFilesProvider/bin" ]; then echo "未找到 MTDataFilesProvider/bin 目录"; return 1; fi
 
-    # === FIX: inyectar en la ultima carpeta smali_classesN disponible ===
+    # Inyectar en la ultima carpeta smali_classesN disponible (evita limite 64K)
     local LAST_SMALI=$(ls -d "${TARGET_DIR}"/smali_classes* 2>/dev/null | sort -V | tail -n 1)
     if [ -n "${LAST_SMALI}" ]; then
         cp -r "MTDataFilesProvider/bin" "${LAST_SMALI}/"
@@ -179,7 +179,7 @@ INJECT_MT_PROVIDER() {
     if grep -q "MTDataFilesProvider" "${MANIFEST_FILE}"; then
         echo "已存在 MT 组件，跳过修改"
     else
-        local PROVIDER_XML="<provider android:name=\"bin.mt.file.content.MTDataFilesProvider\" android:authorities=\"${CURRENT_PKG}.MTDataFilesProvider\" android:exported=\"true\" android:grantUriPermissions=\"true\" android:permission=\"android.permission.MANAGE_DOCUMENTS\"><intent-filter><action android:content.action.DOCUMENTS_PROVIDER\"/></intent-filter></provider>"
+        local PROVIDER_XML="<provider android:name=\"bin.mt.file.content.MTDataFilesProvider\" android:authorities=\"${CURRENT_PKG}.MTDataFilesProvider\" android:exported=\"true\" android:grantUriPermissions=\"true\" android:permission=\"android.permission.MANAGE_DOCUMENTS\"><intent-filter><action android:name=\"android.content.action.DOCUMENTS_PROVIDER\"/></intent-filter></provider>"
         local ACTIVITY_XML="<activity android:name=\"bin.mt.file.content.MTDataFilesWakeUpActivity\" android:exported=\"true\" android:excludeFromRecents=\"true\" android:theme=\"@android:style/Theme.Translucent.NoTitleBar\" />"
         sed -i "s|</application>|${PROVIDER_XML}${ACTIVITY_XML}</application>|g" "${MANIFEST_FILE}"
         echo "AndroidManifest.xml 注入完成"
