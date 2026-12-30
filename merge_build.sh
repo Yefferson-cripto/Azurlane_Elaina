@@ -1,171 +1,79 @@
 #!/bin/bash
 # 合并后的构建脚本，支持APK和XAPK格式
-# 公共变量参数 部分从Github Action中传入
 BUILD_TOOLS_DIR=$(find ${ANDROID_HOME}/build-tools -maxdepth 1 -type d | sort -V | tail -n 1)
 AAPT_PATH="${BUILD_TOOLS_DIR}/aapt"
 DOWNLOAD_DIR="."
 GAME_SERVER=$1
 APK_URL=$2
-BUILD_TYPE="APK" # 默认构建类型
-# 渠道名匹配忽略大小写：huawei / HuAWei 都能认，产物名仍按原始填法
+BUILD_TYPE="APK"
 SERVER_UC=$(printf '%s' "${GAME_SERVER}" | tr 'a-z' 'A-Z')
-DOWNLOAD_MODE="url" # 默认按直链下载，可选 xapk / huawei / meizu
+DOWNLOAD_MODE="url"
 
-# 检查参数
 CHECK_PARAM() {
-    if [ -z "${GAME_SERVER}" ]; then
-        echo "服务器名称不能为空"
-        exit 1
-    fi
-
-    if ! echo "${GAME_SERVER}" | grep -q "^[a-zA-Z0-9]*$"; then
-        echo "服务器参数包含非英文数字字符,请重新输入"
-        exit 1
-    fi
-
-    # 检测是否需要使用XAPK构建模式
-    # 对于国际服务器（EN、JP、KR）和TW服务器，使用XAPK模式
-    # 这些服务器通常通过apkeep直接下载，不需要APK_URL参数
+    if [ -z "${GAME_SERVER}" ]; then echo "服务器名称不能为空"; exit 1; fi
+    if ! echo "${GAME_SERVER}" | grep -q "^[a-zA-Z0-9]*$"; then echo "服务器参数包含非英文数字字符"; exit 1; fi
     case "${SERVER_UC}" in
-        "TW" | "EN" | "JP" | "KR")
-            BUILD_TYPE="XAPK"
-            DOWNLOAD_MODE="xapk"
-            echo "检测到需要使用XAPK构建模式: ${GAME_SERVER}"
-            ;;
-        "HUAWEI")
-            # 华为渠道：走 apkeep 的 AppGallery 源直接取包，不需要 APK_URL
-            BUILD_TYPE="APK"
-            DOWNLOAD_MODE="huawei"
-            echo "使用华为应用市场直取模式: ${GAME_SERVER}（无需填写下载链接）"
-            ;;
-        "MEIZU")
-            # 魅族渠道：走应用商店上架接口拿直链，不需要 APK_URL
-            BUILD_TYPE="APK"
-            DOWNLOAD_MODE="meizu"
-            echo "使用魅族应用商店直取模式: ${GAME_SERVER}（无需填写下载链接）"
-            ;;
-        *)
-            DOWNLOAD_MODE="url"
-            # 其他服务器需要提供APK下载链接
-            if [ -z "${APK_URL}" ]; then
-                echo "APK下载链接不能为空"
-                exit 1
-            fi
-            BUILD_TYPE="APK"
-            echo "使用标准APK构建模式: ${GAME_SERVER}"
-            ;;
+        "TW" | "EN" | "JP" | "KR") BUILD_TYPE="XAPK"; DOWNLOAD_MODE="xapk"; echo "检测到需要使用XAPK构建模式: ${GAME_SERVER}" ;;
+        "HUAWEI") BUILD_TYPE="APK"; DOWNLOAD_MODE="huawei"; echo "使用华为应用市场直取模式" ;;
+        "MEIZU") BUILD_TYPE="APK"; DOWNLOAD_MODE="meizu"; echo "使用魅族应用商店直取模式" ;;
+        *) DOWNLOAD_MODE="url"; if [ -z "${APK_URL}" ]; then echo "APK下载链接不能为空"; exit 1; fi; BUILD_TYPE="APK"; echo "使用标准APK构建模式" ;;
     esac
 }
 
-# 设置包名和文件名（XAPK模式使用）
 SET_BUNDLE_ID() {
     case "${SERVER_UC}" in
-        "TW")
-            GAME_BUNDLE_ID="com.hkmanjuu.azurlane.gp"
-            ;;
-        "EN")
-            GAME_BUNDLE_ID="com.YoStarEN.AzurLane"
-            ;;
-        "JP")
-            GAME_BUNDLE_ID="com.YoStarJP.AzurLane"
-            ;;
-        "KR")
-            GAME_BUNDLE_ID="kr.txwy.and.blhx"
-            ;;
+        "TW") GAME_BUNDLE_ID="com.hkmanjuu.azurlane.gp" ;;
+        "EN") GAME_BUNDLE_ID="com.YoStarEN.AzurLane" ;;
+        "JP") GAME_BUNDLE_ID="com.YoStarJP.AzurLane" ;;
+        "KR") GAME_BUNDLE_ID="kr.txwy.and.blhx" ;;
     esac
     APK_FILENAME="${GAME_BUNDLE_ID}.apk"
     echo "已设置包名为: ${GAME_BUNDLE_ID}"
 }
 
-# 下载apkeep（XAPK模式使用）
 DOWNLOAD_APKEEP() {
-    local OWNER="EFForg"
-    local REPO="apkeep"
-    local LIB_PLATFORM="x86_64-unknown-linux-gnu"
-    local FILENAME="apkeep"
-
+    local OWNER="EFForg" REPO="apkeep" LIB_PLATFORM="x86_64-unknown-linux-gnu" FILENAME="apkeep"
     echo "正在下载apkeep工具..."
     local API_RESPONSE=$(curl -s "https://api.github.com/repos/${OWNER}/${REPO}/releases/tags/1.0.0")
     local DOWNLOAD_LINK=$(echo "${API_RESPONSE}" | jq -r ".assets[] | select(.name | contains(\"${LIB_PLATFORM}\")) | .browser_download_url" | head -n 1)
-    if [ -z "${DOWNLOAD_LINK}" ] || [ "${DOWNLOAD_LINK}" == "null" ]; then
-        echo "无法找到Apkeep下载链接"
-        exit 1
-    fi
-
+    if [ -z "${DOWNLOAD_LINK}" ] || [ "${DOWNLOAD_LINK}" == "null" ]; then echo "无法找到Apkeep下载链接"; exit 1; fi
     curl -L -o "${DOWNLOAD_DIR}/${FILENAME}" "${DOWNLOAD_LINK}"
-    if [ $? -eq 0 ]; then
-        echo "Apkeep下载成功！文件保存至：${DOWNLOAD_DIR}/${FILENAME}"
-        chmod +x "${DOWNLOAD_DIR}/${FILENAME}"
-    else
-        echo "Apkeep下载失败，请重试"
-        exit 1
-    fi
+    if [ $? -eq 0 ]; then echo "Apkeep下载成功！"; chmod +x "${DOWNLOAD_DIR}/${FILENAME}"; else echo "Apkeep下载失败"; exit 1; fi
 }
 
-# 下载ApkTool
 DOWNLOAD_APKTOOL() {
-    local OWNER="iBotPeaches"
-    local REPO="Apktool"
-    local FILENAME="apktool.jar"
-    local DOWNLOAD_LINK=""
-    local FIXED_TAG=""
-
+    local OWNER="iBotPeaches" REPO="Apktool" FILENAME="apktool.jar" DOWNLOAD_LINK="" FIXED_TAG=""
     echo "正在下载Apktool..."
-    # 修复TW在新版Apktool反编译 Androidmanifest.xml 时报错：固定版本
-    if [ "${SERVER_UC}" == "TW" ]; then
-        FIXED_TAG="v2.12.1"
-    fi
-
+    if [ "${SERVER_UC}" == "TW" ]; then FIXED_TAG="v2.12.1"; fi
     if [ -n "${FIXED_TAG}" ]; then
         DOWNLOAD_LINK="https://github.com/${OWNER}/${REPO}/releases/download/${FIXED_TAG}/apktool_${FIXED_TAG#v}.jar"
     else
         local API_RESPONSE=""
-        # 先走 API；带上 token 可以避开匿名 60 次/小时的限流
         if [ -n "${GITHUB_TOKEN}" ]; then
             API_RESPONSE=$(curl -s -H "Authorization: Bearer ${GITHUB_TOKEN}" "https://api.github.com/repos/${OWNER}/${REPO}/releases/latest")
         else
             API_RESPONSE=$(curl -s "https://api.github.com/repos/${OWNER}/${REPO}/releases/latest")
         fi
         DOWNLOAD_LINK=$(printf '%s' "${API_RESPONSE}" | jq -r '[.assets[]? | select(.name | endswith(".jar")) | .browser_download_url] | first // empty' 2>/dev/null)
-        # API 被限流或结构变了（assets 为 null）时，改用 releases/latest 的重定向自己拼地址
         if [ -z "${DOWNLOAD_LINK}" ] || [ "${DOWNLOAD_LINK}" = "null" ]; then
             local LATEST_TAG
             LATEST_TAG=$(curl -sI "https://github.com/${OWNER}/${REPO}/releases/latest" | tr -d '\r' | awk -F'/tag/' 'tolower($1) ~ /^location:/ {print $2; exit}')
-            if [ -n "${LATEST_TAG}" ]; then
-                DOWNLOAD_LINK="https://github.com/${OWNER}/${REPO}/releases/download/${LATEST_TAG}/apktool_${LATEST_TAG#v}.jar"
-            fi
+            if [ -n "${LATEST_TAG}" ]; then DOWNLOAD_LINK="https://github.com/${OWNER}/${REPO}/releases/download/${LATEST_TAG}/apktool_${LATEST_TAG#v}.jar"; fi
         fi
     fi
-
-    if [ -z "${DOWNLOAD_LINK}" ] || [ "${DOWNLOAD_LINK}" = "null" ]; then
-        echo "无法找到Apktool下载链接"
-        exit 1
-    fi
+    if [ -z "${DOWNLOAD_LINK}" ] || [ "${DOWNLOAD_LINK}" = "null" ]; then echo "无法找到Apktool下载链接"; exit 1; fi
     echo "Apktool下载地址：${DOWNLOAD_LINK}"
-
-    if curl -fsSL -o "${DOWNLOAD_DIR}/${FILENAME}" "${DOWNLOAD_LINK}"; then
-        echo "Apktool下载成功！文件保存至：${DOWNLOAD_DIR}/${FILENAME}"
-    else
-        echo "Apktool下载失败，请重试"
-        exit 1
-    fi
+    if curl -fsSL -o "${DOWNLOAD_DIR}/${FILENAME}" "${DOWNLOAD_LINK}"; then echo "Apktool下载成功！"; else echo "Apktool下载失败"; exit 1; fi
 }
 
-# 下载APK（通用函数，根据构建类型执行不同的下载逻辑）
 DOWNLOAD_APK() {
     if [ "${DOWNLOAD_MODE}" = "huawei" ]; then
-        # 华为渠道：apkeep 本身就支持 AppGallery，不用自己维护接口
         local HUAWEI_ID="com.bilibili.blhx.huawei"
         echo "正在通过 apkeep 从华为应用市场下载 ${HUAWEI_ID}..."
         "${DOWNLOAD_DIR}/apkeep" -a "${HUAWEI_ID}" -d huawei-app-gallery "${DOWNLOAD_DIR}/"
-        if [ $? -ne 0 ]; then
-            echo "华为渠道包下载失败！"
-            exit 1
-        fi
-
+        if [ $? -ne 0 ]; then echo "华为渠道包下载失败！"; exit 1; fi
         local SRC_APK=$(find "${DOWNLOAD_DIR}" -maxdepth 1 -name "${HUAWEI_ID}*.apk" | head -n 1)
         if [ -z "${SRC_APK}" ]; then
-            # 万一下成分包格式，就从里面挑最大的那个 apk
             local SRC_XAPK=$(find "${DOWNLOAD_DIR}" -maxdepth 1 -name "${HUAWEI_ID}*.xapk" | head -n 1)
             if [ -n "${SRC_XAPK}" ]; then
                 echo "下载到的是 XAPK，试着提取其中的 APK..."
@@ -180,355 +88,177 @@ DOWNLOAD_APK() {
                 SRC_APK="$BEST"
             fi
         fi
-
-        if [ -z "${SRC_APK}" ] || [ ! -f "${SRC_APK}" ]; then
-            echo "未找到华为渠道包，当前目录内容："
-            ls -la "${DOWNLOAD_DIR}"
-            exit 1
-        fi
+        if [ -z "${SRC_APK}" ] || [ ! -f "${SRC_APK}" ]; then echo "未找到华为渠道包"; ls -la "${DOWNLOAD_DIR}"; exit 1; fi
         mv -f "${SRC_APK}" "${DOWNLOAD_DIR}/${GAME_SERVER}.apk"
         echo "华为渠道包 [${GAME_SERVER}.apk] 下载完成"
     elif [ "${DOWNLOAD_MODE}" = "meizu" ]; then
-        # 魅族渠道：download/url 这个接口不用签名，直接返回带时效签名的直链
-        local MEIZU_ID="com.bilibili.blhx.mz"
-        local MEIZU_JSON="${DOWNLOAD_DIR}/meizu_resp.json"
+        local MEIZU_ID="com.bilibili.blhx.mz" MEIZU_JSON="${DOWNLOAD_DIR}/meizu_resp.json"
         echo "正在请求魅族应用商店直链 ${MEIZU_ID}..."
         curl -fsSL -o "${MEIZU_JSON}" "https://api-store.mlinkapp.com/games/public/download/url?package_name=${MEIZU_ID}"
-        if [ $? -ne 0 ]; then
-            echo "魅族直链接口请求失败"
-            exit 1
-        fi
-
+        if [ $? -ne 0 ]; then echo "魅族直链接口请求失败"; exit 1; fi
         local MEIZU_URL=$(jq -r '[.. | objects | .download_url? // empty] | first // empty' "${MEIZU_JSON}")
-        if [ -z "${MEIZU_URL}" ] || [ "${MEIZU_URL}" = "null" ]; then
-            echo "魅族接口没有返回下载直链，返回内容："
-            cat "${MEIZU_JSON}"
-            exit 1
-        fi
+        if [ -z "${MEIZU_URL}" ] || [ "${MEIZU_URL}" = "null" ]; then echo "魅族接口没有返回下载直链"; cat "${MEIZU_JSON}"; exit 1; fi
         echo "已拿到直链，开始下载..."
         curl -fL -o "${DOWNLOAD_DIR}/${GAME_SERVER}.apk" "${MEIZU_URL}"
-        if [ $? -ne 0 ]; then
-            echo "魅族渠道包下载失败"
-            exit 1
-        fi
+        if [ $? -ne 0 ]; then echo "魅族渠道包下载失败"; exit 1; fi
         rm -f "${MEIZU_JSON}"
         echo "魅族渠道包 [${GAME_SERVER}.apk] 下载完成"
     elif [ "${BUILD_TYPE}" = "XAPK" ]; then
-        # XAPK模式下载逻辑
         echo "正在使用apkeep下载XAPK..."
         "${DOWNLOAD_DIR}/apkeep" -a "${GAME_BUNDLE_ID}" "${DOWNLOAD_DIR}/"
-        if [ $? -ne 0 ]; then
-            echo "XAPK 下载失败！"
-            exit 1
-        fi
+        if [ $? -ne 0 ]; then echo "XAPK 下载失败！"; exit 1; fi
         echo "XAPK [${GAME_BUNDLE_ID}.xapk] 下载成功！"
-
-        echo "当前目录内文件列表:"
-        ls -la "${DOWNLOAD_DIR}"
-        
+        echo "当前目录内文件列表:"; ls -la "${DOWNLOAD_DIR}"
         echo "正在从 XAPK 中提取文件..."
         unzip -o "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.xapk" -d "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}"
-        if [ $? -ne 0 ]; then
-            echo "错误: 解压失败！"
-            exit 1
-        fi
+        if [ $? -ne 0 ]; then echo "错误: 解压失败！"; exit 1; fi
         mv "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}/${GAME_BUNDLE_ID}.apk" "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"
     else
-        # 普通APK模式下载逻辑
         APK_FILENAME="${GAME_SERVER}.apk"
         echo "正在下载APK..."
-        # 官方 CDN 不带 Referer 会直接回 403（body 只有 146 字节），必须带上 UA 和 Referer
-        if ! curl -fL --retry 3 --retry-delay 3 \
-            -A "Mozilla/5.0 (Linux; Android 12; Mobile)" \
-            -e "https://www.biligame.com/" \
-            -o "${DOWNLOAD_DIR}/${APK_FILENAME}" "${APK_URL}"; then
-            echo "APK下载失败"
-            exit 1
-        fi
-        # 防止把 403 错误页当成安装包存下来
-        local APK_SIZE
-        APK_SIZE=$(stat -c %s "${DOWNLOAD_DIR}/${APK_FILENAME}" 2>/dev/null || echo 0)
-        if [ "${APK_SIZE}" -lt 52428800 ]; then
-            echo "下载到的文件只有 ${APK_SIZE} 字节，不是正常的安装包。返回内容前 200 字节："
-            head -c 200 "${DOWNLOAD_DIR}/${APK_FILENAME}"; echo
-            exit 1
-        fi
+        if ! curl -fL --retry 3 --retry-delay 3 -A "Mozilla/5.0 (Linux; Android 12; Mobile)" -e "https://www.biligame.com/" -o "${DOWNLOAD_DIR}/${APK_FILENAME}" "${APK_URL}"; then echo "APK下载失败"; exit 1; fi
+        local APK_SIZE=$(stat -c %s "${DOWNLOAD_DIR}/${APK_FILENAME}" 2>/dev/null || echo 0)
+        if [ "${APK_SIZE}" -lt 52428800 ]; then echo "下载到的文件只有 ${APK_SIZE} 字节，不是正常的安装包"; head -c 200 "${DOWNLOAD_DIR}/${APK_FILENAME}"; echo; exit 1; fi
         echo "APK [${APK_FILENAME}] 下载完成，大小 $((${APK_SIZE} / 1024 / 1024)) MB"
     fi
 }
 
-# 删除原始XAPK（XAPK模式使用）
 DELETE_ORGINAL_XAPK() {
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
-        echo "删除原始XAPK文件..."
-        rm -rf "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.xapk"
-    fi
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then echo "删除原始XAPK文件..."; rm -rf "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.xapk"; fi
 }
 
-# 验证APK
 VERIFY_APK() {
     local APK_TO_VERIFY
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
-        APK_TO_VERIFY="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"
-    else
-        APK_TO_VERIFY="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"
-    fi
-    
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then APK_TO_VERIFY="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"; else APK_TO_VERIFY="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"; fi
     echo "正在验证APK: ${APK_TO_VERIFY}"
     [ ! -f "${APK_TO_VERIFY}" ] && { echo "APK文件未找到"; exit 1; }
-    
     local FILE_SIZE=$(stat -f%z "${APK_TO_VERIFY}" 2>/dev/null || stat -c%s "${APK_TO_VERIFY}" 2>/dev/null)
     [ "${FILE_SIZE}" -lt 1024 ] && { echo "APK文件大小异常"; exit 1; }
     unzip -t "${APK_TO_VERIFY}" >/dev/null 2>&1 || { echo "APK文件损坏"; exit 1; }
     echo "APK验证通过"
 }
 
-# APK 解包
 DECODE_APK() {
     local APK_TO_DECODE
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
-        APK_TO_DECODE="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"
-    else
-        APK_TO_DECODE="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"
-    fi
-    
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then APK_TO_DECODE="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"; else APK_TO_DECODE="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"; fi
     echo "APK反编译: ${APK_TO_DECODE}"
     java -jar "${DOWNLOAD_DIR}/apktool.jar" d -f "${APK_TO_DECODE}" -o "${DOWNLOAD_DIR}/DECODE_Output"
-    if [ $? -ne 0 ]; then
-        echo "错误: APK 反编译失败！"
-        exit 1
-    fi
+    if [ $? -ne 0 ]; then echo "错误: APK 反编译失败！"; exit 1; fi
     echo "反编译完成。"
 }
 
-# 删除源APK
 DELETE_ORGINAL_APK() {
     local APK_TO_DELETE
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
-        APK_TO_DELETE="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"
-    else
-        APK_TO_DELETE="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"
-    fi
-    
-    echo "删除原始APK文件..."
-    rm -rf "${APK_TO_DELETE}"
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then APK_TO_DELETE="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"; else APK_TO_DELETE="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"; fi
+    echo "删除原始APK文件..."; rm -rf "${APK_TO_DELETE}"
 }
 
-# 注入MT文件提供器
 INJECT_MT_PROVIDER() {
     echo "正在注入 MTDataFilesProvider..."
     local TARGET_DIR="${DOWNLOAD_DIR}/DECODE_Output"
     local MANIFEST_FILE="${TARGET_DIR}/AndroidManifest.xml"
-    
-    # 检查清单文件是否存在，防止路径错误
-    if [ ! -f "${MANIFEST_FILE}" ]; then
-        echo "错误：找不到 ${MANIFEST_FILE}，解包可能失败或路径不匹配！"
-        return 1
-    fi
-    
-    # 1. 自动获取包名（如果是XAPK则使用预设，如果是APK则从清单提取）
+    if [ ! -f "${MANIFEST_FILE}" ]; then echo "错误：找不到 ${MANIFEST_FILE}"; return 1; fi
     local CURRENT_PKG=""
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
-        CURRENT_PKG="${GAME_BUNDLE_ID}"
-    else
-        CURRENT_PKG=$(grep -oP 'package="\K[^"]+' "${MANIFEST_FILE}")
-    fi
-
-    if [ -z "${CURRENT_PKG}" ]; then
-        echo "无法识别包名，取消注入"
-        return 1
-    fi
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then CURRENT_PKG="${GAME_BUNDLE_ID}"; else CURRENT_PKG=$(grep -oP 'package="\K[^"]+' "${MANIFEST_FILE}"); fi
+    if [ -z "${CURRENT_PKG}" ]; then echo "无法识别包名，取消注入"; return 1; fi
     echo "识别到目标包名: ${CURRENT_PKG}"
-
-    # 2. 拷贝 Smali 文件 (保持 bin/mt/file/content/ 结构)
     mkdir -p "${TARGET_DIR}/smali"
-    if [ ! -d "MTDataFilesProvider/bin" ]; then
-        echo "未找到 MTDataFilesProvider/bin 目录，请检查路径"
-        return 1
-    fi
-    
-    if [ -d "${TARGET_DIR}/smali_classes2" ]; then
-        cp -r "MTDataFilesProvider/bin" "${TARGET_DIR}/smali_classes2/"
-        echo "Smali 文件成功拷贝至 smali_classes2 (规避 64K 限制)"
+    if [ ! -d "MTDataFilesProvider/bin" ]; then echo "未找到 MTDataFilesProvider/bin 目录"; return 1; fi
+
+    # === FIX: inyectar en la ultima carpeta smali_classesN disponible ===
+    local LAST_SMALI=$(ls -d "${TARGET_DIR}"/smali_classes* 2>/dev/null | sort -V | tail -n 1)
+    if [ -n "${LAST_SMALI}" ]; then
+        cp -r "MTDataFilesProvider/bin" "${LAST_SMALI}/"
+        echo "Smali 文件成功拷贝至 $(basename ${LAST_SMALI}) (规避 64K 限制)"
     else
+        mkdir -p "${TARGET_DIR}/smali_classes3"
         cp -r "MTDataFilesProvider/bin" "${TARGET_DIR}/smali_classes3/"
         echo "Smali 文件成功拷贝至 smali_classes3 (规避 64K 限制)"
     fi
-    
-    # 3. 修改 AndroidManifest.xml
+
     if grep -q "MTDataFilesProvider" "${MANIFEST_FILE}"; then
         echo "已存在 MT 组件，跳过修改"
     else
-        local PROVIDER_XML="<provider android:name=\"bin.mt.file.content.MTDataFilesProvider\" android:authorities=\"${CURRENT_PKG}.MTDataFilesProvider\" android:exported=\"true\" android:grantUriPermissions=\"true\" android:permission=\"android.permission.MANAGE_DOCUMENTS\"><intent-filter><action android:name=\"android.content.action.DOCUMENTS_PROVIDER\"/></intent-filter></provider>"
+        local PROVIDER_XML="<provider android:name=\"bin.mt.file.content.MTDataFilesProvider\" android:authorities=\"${CURRENT_PKG}.MTDataFilesProvider\" android:exported=\"true\" android:grantUriPermissions=\"true\" android:permission=\"android.permission.MANAGE_DOCUMENTS\"><intent-filter><action android:content.action.DOCUMENTS_PROVIDER\"/></intent-filter></provider>"
         local ACTIVITY_XML="<activity android:name=\"bin.mt.file.content.MTDataFilesWakeUpActivity\" android:exported=\"true\" android:excludeFromRecents=\"true\" android:theme=\"@android:style/Theme.Translucent.NoTitleBar\" />"
-        
         sed -i "s|</application>|${PROVIDER_XML}${ACTIVITY_XML}</application>|g" "${MANIFEST_FILE}"
         echo "AndroidManifest.xml 注入完成"
-
-        # 二次校验是否注入成功
-        if grep -q "MTDataFilesProvider" "${MANIFEST_FILE}"; then
-            echo "AndroidManifest.xml 注入成功！"
-        else
-            echo "AndroidManifest.xml 注入失败！"
-            return 1
-        fi
+        if grep -q "MTDataFilesProvider" "${MANIFEST_FILE}"; then echo "AndroidManifest.xml 注入成功！"; else echo "AndroidManifest.xml 注入失败！"; return 1; fi
     fi
 }
 
-# 注入 Elaina 补丁
 PATCH_APK() {
     echo "INFO: 正在合入 Elaina 补丁..."
-    
-    # 注入 .so 库文件
     if [ -d "libs" ]; then
         echo "正在复制动态库文件到 lib 目录..."
         mkdir -p DECODE_Output/lib/
         cp -r libs/* DECODE_Output/lib/
     else
-        echo "仓库中未找到 libs 文件夹"
-        exit 1
+        echo "仓库中未找到 libs 文件夹"; exit 1
     fi
-
-    # 定位并修改 Smali 代码
     local SMALI_FILE=$(find DECODE_Output -type f -name "UnityPlayerActivity.smali" | head -n 1)
-    if [ -z "${SMALI_FILE}" ]; then
-        echo "未找到 UnityPlayerActivity.smali"
-        exit 1
-    fi
+    if [ -z "${SMALI_FILE}" ]; then echo "未找到 UnityPlayerActivity.smali"; exit 1; fi
     echo "修改: ${SMALI_FILE}"
-
-    # 注入 native init 
     sed -i '/# direct methods/a \
     .method private static native init(Landroid/content/Context;)V\n.end method\n' "$SMALI_FILE"
-
-    # 在 onCreate 方法中注入加载库和初始化逻辑
     sed -i '/\.method.*onCreate(Landroid\/os\/Bundle;)V/a \
     const-string v0, "Elaina"\n\
     invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n\
     invoke-static {p0}, Lcom/unity3d/player/UnityPlayerActivity;->init(Landroid/content/Context;)V' "$SMALI_FILE"
-
     echo "Smali 代码注入完成"
 }
 
-# 打包APK
 BUILD_APK() {
     local OUTPUT_APK
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
-        OUTPUT_APK="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"
-    else
-        OUTPUT_APK="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"
-    fi
-    
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then OUTPUT_APK="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"; else OUTPUT_APK="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"; fi
     echo "正在重新构建已打补丁的 APK 文件: ${OUTPUT_APK}"
     java -jar "${DOWNLOAD_DIR}/apktool.jar" b -f "${DOWNLOAD_DIR}/DECODE_Output" -o "${OUTPUT_APK}"
-    if [ $? -ne 0 ]; then
-        echo "错误: APK 构建失败！"
-        exit 1
-    fi
+    if [ $? -ne 0 ]; then echo "错误: APK 构建失败！"; exit 1; fi
     echo "APK 构建成功"
 }
 
-# 优化并签名APK
 OPTIMIZE_AND_SIGN_APK() {
     export PATH=${PATH}:${BUILD_TOOLS_DIR}
-    local KEY_DIR="${DOWNLOAD_DIR}/key/"
-    local PRIVATE_KEY="${KEY_DIR}testkey.pk8"
-    local CERTIFICATE="${KEY_DIR}testkey.x509.pem"
-    local INPUT_APK
-    local UNSIGNED_APK
-    local FINAL_APK
-    
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
-        INPUT_APK="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"
-        UNSIGNED_APK="${GAME_BUNDLE_ID}.unsigned.apk"
-    else
-        INPUT_APK="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"
-        UNSIGNED_APK="${GAME_SERVER}.unsigned.apk"
-    fi
-    
+    local KEY_DIR="${DOWNLOAD_DIR}/key/" PRIVATE_KEY="${KEY_DIR}testkey.pk8" CERTIFICATE="${KEY_DIR}testkey.x509.pem" INPUT_APK UNSIGNED_APK FINAL_APK
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then INPUT_APK="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"; UNSIGNED_APK="${GAME_BUNDLE_ID}.unsigned.apk"; else INPUT_APK="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"; UNSIGNED_APK="${GAME_SERVER}.unsigned.apk"; fi
     local OUTPUT_APK="${DOWNLOAD_DIR}/${UNSIGNED_APK}"
-    local FINAL_APK="${INPUT_APK}"
-
-    if [ ! -f "${INPUT_APK}" ]; then
-        echo "错误：找不到输入APK文件: ${INPUT_APK}"
-        exit 1
-    fi
-
-    if [ ! -f "${PRIVATE_KEY}" ] || [ ! -f "${CERTIFICATE}" ]; then
-        echo "错误：找不到签名密钥文件"
-        echo "请确保以下文件存在："
-        echo "  - ${PRIVATE_KEY}"
-        echo "  - ${CERTIFICATE}"
-        exit 1
-    else
-        echo "已找到签名密钥："
-        echo "  - ${PRIVATE_KEY}"
-        echo "  - ${CERTIFICATE}"
-    fi
-
+    FINAL_APK="${INPUT_APK}"
+    if [ ! -f "${INPUT_APK}" ]; then echo "错误：找不到输入APK文件: ${INPUT_APK}"; exit 1; fi
+    if [ ! -f "${PRIVATE_KEY}" ] || [ ! -f "${CERTIFICATE}" ]; then echo "错误：找不到签名密钥文件"; exit 1; fi
     echo "正在优化APK..."
     if zipalign -f 4 "${INPUT_APK}" "${OUTPUT_APK}"; then
-        echo "优化成功"
-        rm "${INPUT_APK}"
-
+        echo "优化成功"; rm "${INPUT_APK}"
         echo "正在签名APK..."
         if apksigner sign --key "${PRIVATE_KEY}" --cert "${CERTIFICATE}" "${OUTPUT_APK}"; then
-            echo "签名成功"
-            mv "${OUTPUT_APK}" "${FINAL_APK}"
-        else
-            echo "签名失败"
-            exit 1
-        fi
-    else
-        echo "优化失败"
-        exit 1
-    fi
+            echo "签名成功"; mv "${OUTPUT_APK}" "${FINAL_APK}"
+        else echo "签名失败"; exit 1; fi
+    else echo "优化失败"; exit 1; fi
 }
 
-# 获取并传回游戏版本
 GET_GAME_VERSION() {
     local APK_TO_CHECK
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
-        APK_TO_CHECK="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"
-    else
-        APK_TO_CHECK="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"
-    fi
-    
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then APK_TO_CHECK="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"; else APK_TO_CHECK="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"; fi
     if [ -f "${APK_TO_CHECK}" ]; then
         if [ -f "${AAPT_PATH}" ]; then
             GAME_VERSION=$("${AAPT_PATH}" dump badging "${APK_TO_CHECK}" | grep "versionName" | sed "s/.*versionName='\([^']*\)'.*/\1/" | head -1)
-            if [ -z "${GAME_VERSION}" ] || [ "${GAME_VERSION}" = "''" ]; then
-                GAME_VERSION="未知"
-                echo "警告：无法从APK提取版本信息"
-            fi
-        else
-            echo "错误：找不到aapt工具: ${AAPT_PATH}"
-        fi
-    else
-        echo "错误：APK文件不存在: ${APK_TO_CHECK}"
-    fi
+            if [ -z "${GAME_VERSION}" ] || [ "${GAME_VERSION}" = "''" ]; then GAME_VERSION="未知"; echo "警告：无法从APK提取版本信息"; fi
+        else echo "错误：找不到aapt工具: ${AAPT_PATH}"; fi
+    else echo "错误：APK文件不存在: ${APK_TO_CHECK}"; fi
     echo "VERSION=${GAME_VERSION}" >> "${GITHUB_ENV}"
     echo "游戏版本: ${GAME_VERSION}"
 }
 
-# 重命名APK（APK模式使用）
 RENAME_APK() {
     if [ "${BUILD_TYPE}" = "APK" ] && [ -f "${DOWNLOAD_DIR}/${GAME_SERVER}.apk" ]; then
         if [ -f "${AAPT_PATH}" ]; then
             PACKAGE_NAME=$("${AAPT_PATH}" dump badging "${DOWNLOAD_DIR}/${GAME_SERVER}.apk" | grep "package: name=" | cut -d"'" -f2 | head -1)
-            if [ -z "${PACKAGE_NAME}" ] || [ "${PACKAGE_NAME}" = "''" ]; then
-                PACKAGE_NAME="${GAME_SERVER}"
-                echo "警告：无法从APK提取包名，使用服务器名称作为包名"
-            fi
+            if [ -z "${PACKAGE_NAME}" ] || [ "${PACKAGE_NAME}" = "''" ]; then PACKAGE_NAME="${GAME_SERVER}"; echo "警告：无法从APK提取包名"; fi
             mv "${DOWNLOAD_DIR}/${GAME_SERVER}.apk" "${DOWNLOAD_DIR}/${PACKAGE_NAME}.apk"
             echo "重命名成功 [${PACKAGE_NAME}.apk]"
-        else
-            echo "错误：找不到aapt工具: ${AAPT_PATH}"
-        fi
+        else echo "错误：找不到aapt工具: ${AAPT_PATH}"; fi
     fi
 }
 
-# 移动修改后的APK到源目录并重新打包XAPK（XAPK模式使用）
 REPACK_XAPK() {
     if [ "${BUILD_TYPE}" = "XAPK" ]; then
         echo "正在重新打包XAPK..."
@@ -541,108 +271,55 @@ REPACK_XAPK() {
     fi
 }
 
-# 生成7z分卷压缩包
 CREATE_SPLIT_ARCHIVES() {
     local FINAL_FILE
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
-        FINAL_FILE="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.xapk"
-    else
-        if [ -f "${DOWNLOAD_DIR}/${PACKAGE_NAME}.apk" ]; then
-            FINAL_FILE="${DOWNLOAD_DIR}/${PACKAGE_NAME}.apk"
-        else
-            FINAL_FILE="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"
-        fi
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then FINAL_FILE="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.xapk"; else
+        if [ -f "${DOWNLOAD_DIR}/${PACKAGE_NAME}.apk" ]; then FINAL_FILE="${DOWNLOAD_DIR}/${PACKAGE_NAME}.apk"; else FINAL_FILE="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"; fi
     fi
-    
-    if [ ! -f "${FINAL_FILE}" ]; then
-        echo "错误: 最终文件未找到: ${FINAL_FILE}"
-        exit 1
-    fi
+    if [ ! -f "${FINAL_FILE}" ]; then echo "错误: 最终文件未找到: ${FINAL_FILE}"; exit 1; fi
     echo "正在压缩 ${FINAL_FILE}"
-    7z a -v800M "${GAME_SERVER}-V.${GAME_VERSION}.7z" "${FINAL_FILE}" || {
-        echo "错误: 7z 压缩失败！"
-        exit 1
-    }
+    7z a -v800M "${GAME_SERVER}-V.${GAME_VERSION}.7z" "${FINAL_FILE}" || { echo "错误: 7z 压缩失败！"; exit 1; }
     echo "分卷压缩完成: ${GAME_SERVER}-V.${GAME_VERSION}.7z"
 }
 
-# 获取 ELAINA 补丁版本
 PATCH_VERSIONS() {
     echo "正在获取补丁版本号..."
     local VERSION_FILE="versions.txt"
-    
-    # 检查版本文件是否存在
-    if [ ! -f "${VERSION_FILE}" ]; then
-        echo "错误：未找到版本文件 ${VERSION_FILE}！"
-        exit 1
-    fi
-    
+    if [ ! -f "${VERSION_FILE}" ]; then echo "错误：未找到版本文件 ${VERSION_FILE}！"; exit 1; fi
     local GET_VERSION=$(cat "${VERSION_FILE}" | xargs)
-    
     echo "ELAINA_VERSION=${GET_VERSION}" >> "${GITHUB_ENV}"
     echo "成功获取补丁版本: ${GET_VERSION}"
 }
 
-# 打印Logo
 PRINT_LOGO() {
     cat << "EOF"
-
  ________  ________  ___  ___  ________  ___       ________  ________   _______              ___  _____ ______   ________  ________      
 |\   __  \|\_____  \|\  \|\  \|\   __  \|\  \     |\   __  \|\   ___  \|\  ___ \            |\  \|\   _ \  _   \|\   __  \|\   __  \     
 \ \  \|\  \\___/  /\ \  \\  \ \  \|\  \ \  \    \ \  \|\  \ \  \\ \  \ \   __/|           \ \  \ \  \\__\ \  \ \  \|\ /\ \  \|\  \    
- \ \   __  \   /  / /\ \  \\  \ \   _  _\ \  \    \ \   __  \ \  \\ \  \ \  \_|/__       __ \ \  \ \  \\|__| \  \ \   __  \ \  \\  \\  
+ \ \   __  \   /  / /\ \  \\  \ \   _  _\ \  \    \ \   __  \ \  \\ \  \ \  \_|/__       __ \  \ \  \\|__| \  \ \   __  \ \  \\  \\  
   \ \  \ \  \ /  /_/__\ \  \\  \ \  \\  \\ \  \____\ \  \ \  \ \  \\ \  \ \  \_|\ \     |\  \\\_\  \ \  \    \ \  \ \  \|\  \ \  \\  \\  
    \ \__\ \__\\________\ \_______\ \__\\ _\\ \_______\ \__\ \__\ \__\\ \__\ \_______\    \ \________\ \__\    \ \__\ \_______\ \_____  \ 
     \|__|\|__\|\|_______|\|_______|\|__|\|__\|_______|\|__|\|__|\|__| \|__\|_______|     \|________|\|__|     \|__\|_______|\|___| \__\
                                                                                                                                     \|__|
-                                                                                                                                         
-                                                                                                                                                                                                 
 EOF
 }
 
-# 主执行函数
-main() {
-    PRINT_LOGO
-    CHECK_PARAM
-    
-    # 根据构建类型执行不同的流程
-    if [ "${BUILD_TYPE}" = "XAPK" ]; then
-        # XAPK构建流程
-        SET_BUNDLE_ID
-        DOWNLOAD_APKEEP
-        DOWNLOAD_APKTOOL
-        DOWNLOAD_APK
-        DELETE_ORGINAL_XAPK
-        VERIFY_APK
-        DECODE_APK
-        DELETE_ORGINAL_APK
-        PATCH_APK
-        INJECT_MT_PROVIDER
-        PATCH_VERSIONS
-        BUILD_APK
-        OPTIMIZE_AND_SIGN_APK
-        GET_GAME_VERSION
-        REPACK_XAPK
-    else
-        # APK构建流程
-        DOWNLOAD_APKTOOL
-        DOWNLOAD_APK
-        VERIFY_APK
-        DECODE_APK
-        DELETE_ORGINAL_APK
-        PATCH_APK
-        INJECT_MT_PROVIDER
-        PATCH_VERSIONS
-        BUILD_APK
-        OPTIMIZE_AND_SIGN_APK
-        GET_GAME_VERSION
-        RENAME_APK
-    fi
-    
-    # 共同的后续步骤
-    CREATE_SPLIT_ARCHIVES
-    echo "构建完成！构建类型: ${BUILD_TYPE}"
-}
-
-# 执行主函数
-main
+# 主流程
+CHECK_PARAM
+if [ "${BUILD_TYPE}" = "XAPK" ]; then SET_BUNDLE_ID; fi
+DOWNLOAD_APKEEP
+DOWNLOAD_APKTOOL
+DOWNLOAD_APK
+DELETE_ORGINAL_XAPK
+VERIFY_APK
+DECODE_APK
+DELETE_ORGINAL_APK
+INJECT_MT_PROVIDER
+PATCH_APK
+BUILD_APK
+OPTIMIZE_AND_SIGN_APK
+GET_GAME_VERSION
+if [ "${BUILD_TYPE}" = "APK" ]; then RENAME_APK; fi
+REPACK_XAPK
+CREATE_SPLIT_ARCHIVES
+PATCH_VERSIONS
