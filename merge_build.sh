@@ -165,7 +165,6 @@ INJECT_MT_PROVIDER() {
     mkdir -p "${TARGET_DIR}/smali"
     if [ ! -d "MTDataFilesProvider/bin" ]; then echo "未找到 MTDataFilesProvider/bin 目录"; return 1; fi
 
-    # Inyectar en la ultima carpeta smali_classesN disponible (evita limite 64K)
     local LAST_SMALI=$(ls -d "${TARGET_DIR}"/smali_classes* 2>/dev/null | sort -V | tail -n 1)
     if [ -n "${LAST_SMALI}" ]; then
         cp -r "MTDataFilesProvider/bin" "${LAST_SMALI}/"
@@ -180,6 +179,179 @@ INJECT_MT_PROVIDER() {
         echo "已存在 MT 组件，跳过修改"
     else
         local PROVIDER_XML="<provider android:name=\"bin.mt.file.content.MTDataFilesProvider\" android:authorities=\"${CURRENT_PKG}.MTDataFilesProvider\" android:exported=\"true\" android:grantUriPermissions=\"true\" android:permission=\"android.permission.MANAGE_DOCUMENTS\"><intent-filter><action android:name=\"android.content.action.DOCUMENTS_PROVIDER\"/></intent-filter></provider>"
+        local ACTIVITY_XML="<activity android:name=\"bin.mt.file.content.MTDataFilesWakeUpActivity\" android:exported=\"true\" android:excludeFromRecents=\"true\" android:theme=\"@android:style/Theme.Translucent.NoTitleBar\" />"
+        sed -i "s|</application>|${PROVIDER_XML}${ACTIVITY_XML}</application>|g" "${MANIFEST_FILE}"
+        echo "AndroidManifest.xml 注入完成"
+        if grep -q "MTDataFilesProvider" "${MANIFEST_FILE}"; then echo "AndroidManifest.xml 注入成功！"; else echo "AndroidManifest.xml 注入失败！"; return 1; fi
+    fi
+}
+
+PATCH_APK() {
+    echo "INFO: 正在合入 Elaina 补丁..."
+    if [ -d "libs" ]; then
+        echo "正在复制动态库文件到 lib 目录..."
+        mkdir -p DECODE_Output/lib/
+        cp -r libs/* DECODE_Output/lib/
+    else
+        echo "仓库中未找到 libs 文件夹"; exit 1
+    fi
+    local SMALI_FILE=$(find DECODE_Output -type f -name "UnityPlayerActivity.smali" | head -n 1)
+    if [ -z "${SMALI_FILE}" ]; then echo "未找到 UnityPlayerActivity.smali"; exit 1; fi
+    echo "修改: ${SMALI_FILE}"
+    sed -i '/# direct methods/a \
+    .method private static native init(Landroid/content/Context;)V\n.end method\n' "$SMALI_FILE"
+    sed -i '/\.method.*onCreate(Landroid\/os\/Bundle;)V/a \
+    const-string v0, "Elaina"\n\
+    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n\
+    invoke-static {p0}, Lcom/unity3d/player/UnityPlayerActivity;->init(Landroid/content/Context;)V' "$SMALI_FILE"
+    echo "Smali 代码注入完成"
+}
+
+BUILD_APK() {
+    local OUTPUT_APK
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then OUTPUT_APK="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"; else OUTPUT_APK="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"; fi
+    echo "正在重新构建已打补丁的 APK 文件: ${OUTPUT_APK}"
+    java -jar "${DOWNLOAD_DIR}/apktool.jar" b -f "${DOWNLOAD_DIR}/DECODE_Output" -o "${OUTPUT_APK}"
+    if [ $? -ne 0 ]; then echo "错误: APK 构建失败！"; exit 1; fi
+    echo "APK 构建成功"
+}
+
+OPTIMIZE_AND_SIGN_APK() {
+    export PATH=${PATH}:${BUILD_TOOLS_DIR}
+    local KEY_DIR="${DOWNLOAD_DIR}/key/"
+    local KEYSTORE="${KEY_DIR}elaina.keystore"
+    local INPUT_APK UNSIGNED_APK FINAL_APK
+
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then
+        INPUT_APK="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"
+        UNSIGNED_APK="${GAME_BUNDLE_ID}.unsigned.apk"
+    else
+        INPUT_APK="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"
+        UNSIGNED_APK="${GAME_SERVER}.unsigned.apk"
+    fi
+
+    local OUTPUT_APK="${DOWNLOAD_DIR}/${UNSIGNED_APK}"
+    FINAL_APK="${INPUT_APK}"
+
+    if [ ! -f "${INPUT_APK}" ]; then echo "错误：找不到输入APK文件: ${INPUT_APK}"; exit 1; fi
+
+    mkdir -p "${KEY_DIR}"
+    if [ ! -f "${KEYSTORE}" ]; then
+        echo "正在生成签名密钥..."
+        keytool -genkey -v -keystore "${KEYSTORE}" -alias elaina -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass 123456 -keypass 123456 -dname "CN=Elaina, OU=Mod, O=Elaina, L=Local, S=Local, C=US"
+        if [ $? -ne 0 ]; then echo "错误：密钥生成失败"; exit 1; fi
+        echo "密钥生成成功"
+    else
+        echo "使用已有密钥"
+    fi
+
+    echo "正在优化APK..."
+    if zipalign -f 4 "${INPUT_APK}" "${OUTPUT_APK}"; then
+        echo "优化成功"
+        rm "${INPUT_APK}"
+        echo "正在签名APK..."
+        if apksigner sign --ks "${KEYSTORE}" --ks-pass pass:123456 --key-pass pass:123456 --ks-key-alias elaina "${OUTPUT_APK}"; then
+            echo "签名成功"
+            mv "${OUTPUT_APK}" "${FINAL_APK}"
+        else
+            echo "签名失败"
+            exit 1
+        fi
+    else
+        echo "优化失败"
+        exit 1
+    fi
+}
+
+GET_GAME_VERSION() {
+    local APK_TO_CHECK
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then APK_TO_CHECK="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk"; else APK_TO_CHECK="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"; fi
+    if [ -f "${APK_TO_CHECK}" ]; then
+        if [ -f "${AAPT_PATH}" ]; then
+            GAME_VERSION=$("${AAPT_PATH}" dump badging "${APK_TO_CHECK}" | grep "versionName" | sed "s/.*versionName='\([^']*\)'.*/\1/" | head -1)
+            if [ -z "${GAME_VERSION}" ] || [ "${GAME_VERSION}" = "''" ]; then GAME_VERSION="未知"; echo "警告：无法从APK提取版本信息"; fi
+        else echo "错误：找不到aapt工具: ${AAPT_PATH}"; fi
+    else echo "错误：APK文件不存在: ${APK_TO_CHECK}"; fi
+    echo "VERSION=${GAME_VERSION}" >> "${GITHUB_ENV}"
+    echo "游戏版本: ${GAME_VERSION}"
+}
+
+RENAME_APK() {
+    if [ "${BUILD_TYPE}" = "APK" ] && [ -f "${DOWNLOAD_DIR}/${GAME_SERVER}.apk" ]; then
+        if [ -f "${AAPT_PATH}" ]; then
+            PACKAGE_NAME=$("${AAPT_PATH}" dump badging "${DOWNLOAD_DIR}/${GAME_SERVER}.apk" | grep "package: name=" | cut -d"'" -f2 | head -1)
+            if [ -z "${PACKAGE_NAME}" ] || [ "${PACKAGE_NAME}" = "''" ]; then PACKAGE_NAME="${GAME_SERVER}"; echo "警告：无法从APK提取包名"; fi
+            mv "${DOWNLOAD_DIR}/${GAME_SERVER}.apk" "${DOWNLOAD_DIR}/${PACKAGE_NAME}.apk"
+            echo "重命名成功 [${PACKAGE_NAME}.apk]"
+        else echo "错误：找不到aapt工具: ${AAPT_PATH}"; fi
+    fi
+}
+
+REPACK_XAPK() {
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then
+        echo "正在重新打包XAPK..."
+        mkdir -p "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}"
+        mv -f "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.apk" "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}/${GAME_BUNDLE_ID}.apk"
+        cd "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}" && zip -r "${GAME_BUNDLE_ID}.xapk" *
+        cd - > /dev/null
+        mv "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}/${GAME_BUNDLE_ID}.xapk" "${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.xapk"
+        echo "XAPK重新打包完成"
+    fi
+}
+
+CREATE_SPLIT_ARCHIVES() {
+    local FINAL_FILE
+    if [ "${BUILD_TYPE}" = "XAPK" ]; then FINAL_FILE="${DOWNLOAD_DIR}/${GAME_BUNDLE_ID}.xapk"; else
+        if [ -f "${DOWNLOAD_DIR}/${PACKAGE_NAME}.apk" ]; then FINAL_FILE="${DOWNLOAD_DIR}/${PACKAGE_NAME}.apk"; else FINAL_FILE="${DOWNLOAD_DIR}/${GAME_SERVER}.apk"; fi
+    fi
+    if [ ! -f "${FINAL_FILE}" ]; then echo "错误: 最终文件未找到: ${FINAL_FILE}"; exit 1; fi
+    echo "正在压缩 ${FINAL_FILE}"
+    7z a -v800M "${GAME_SERVER}-V.${GAME_VERSION}.7z" "${FINAL_FILE}" || { echo "错误: 7z 压缩失败！"; exit 1; }
+    echo "分卷压缩完成: ${GAME_SERVER}-V.${GAME_VERSION}.7z"
+}
+
+PATCH_VERSIONS() {
+    echo "正在获取补丁版本号..."
+    local VERSION_FILE="versions.txt"
+    if [ ! -f "${VERSION_FILE}" ]; then echo "错误：未找到版本文件 ${VERSION_FILE}！"; exit 1; fi
+    local GET_VERSION=$(cat "${VERSION_FILE}" | xargs)
+    echo "ELAINA_VERSION=${GET_VERSION}" >> "${GITHUB_ENV}"
+    echo "成功获取补丁版本: ${GET_VERSION}"
+}
+
+PRINT_LOGO() {
+    cat << "EOF"
+ ________  ________  ___  ___  ________  ___       ________  ________   _______              ___  _____ ______   ________  ________      
+|\   __  \|\_____  \|\  \|\  \|\   __  \|\  \     |\   __  \|\   ___  \|\  ___ \            |\  \|\   _ \  _   \|\   __  \|\   __  \     
+\ \  \|\  \\___/  /\ \  \\  \ \  \|\  \ \  \    \ \  \|\  \ \  \\ \  \ \   __/|           \ \  \ \  \\__\ \  \ \  \|\ /\ \  \|\  \    
+ \ \   __  \   /  / /\ \  \\  \ \   _  _\ \  \    \ \   __  \ \  \\ \  \ \  \_|/__       __ \  \ \  \\|__| \  \ \   __  \ \  \\  \\  
+  \ \  \ \  \ /  /_/__\ \  \\  \ \  \\  \\ \  \____\ \  \ \  \ \  \\ \  \ \  \_|\ \     |\  \\\_\  \ \  \    \ \  \ \  \|\  \ \  \\  \\  
+   \ \__\ \__\\________\ \_______\ \__\\ _\\ \_______\ \__\ \__\ \__\\ \__\ \_______\    \ \________\ \__\    \ \__\ \_______\ \_____  \ 
+    \|__|\|__\|\|_______|\|_______|\|__|\|__\|_______|\|__|\|__|\|__| \|__\|_______|     \|________|\|__|     \|__\|_______|\|___| \__\
+                                                                                                                                    \|__|
+EOF
+}
+
+# 主流程
+CHECK_PARAM
+if [ "${BUILD_TYPE}" = "XAPK" ]; then SET_BUNDLE_ID; fi
+DOWNLOAD_APKEEP
+DOWNLOAD_APKTOOL
+DOWNLOAD_APK
+DELETE_ORGINAL_XAPK
+VERIFY_APK
+DECODE_APK
+DELETE_ORGINAL_APK
+INJECT_MT_PROVIDER
+PATCH_APK
+BUILD_APK
+OPTIMIZE_AND_SIGN_APK
+GET_GAME_VERSION
+if [ "${BUILD_TYPE}" = "APK" ]; then RENAME_APK; fi
+REPACK_XAPK
+CREATE_SPLIT_ARCHIVES
+PATCH_VERSIONStrue\" android:permission=\"android.permission.MANAGE_DOCUMENTS\"><intent-filter><action android:name=\"android.content.action.DOCUMENTS_PROVIDER\"/></intent-filter></provider>"
         local ACTIVITY_XML="<activity android:name=\"bin.mt.file.content.MTDataFilesWakeUpActivity\" android:exported=\"true\" android:excludeFromRecents=\"true\" android:theme=\"@android:style/Theme.Translucent.NoTitleBar\" />"
         sed -i "s|</application>|${PROVIDER_XML}${ACTIVITY_XML}</application>|g" "${MANIFEST_FILE}"
         echo "AndroidManifest.xml 注入完成"
